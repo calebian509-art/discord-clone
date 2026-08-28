@@ -1,0 +1,176 @@
+from flask import Flask, send_from_directory
+from flask_socketio import SocketIO, emit, join_room, leave_room
+import sqlite3, os, time
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DB = os.path.join(BASE, 'discord_clone.db')
+app = Flask(__name__, static_folder='.', static_url_path='')
+socketio = SocketIO(app, cors_allowed_origins='*', async_mode='threading')
+
+CHANNELS = ['general', 'memes', 'gaming', 'random']
+
+def db():
+    c = sqlite3.connect(DB, timeout=10)
+    c.row_factory = sqlite3.Row
+    return c
+
+def init_db():
+    c = db()
+    c.executescript('''
+    CREATE TABLE IF NOT EXISTS users (
+      username TEXT PRIMARY KEY,
+      avatar TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS channels (
+      name TEXT PRIMARY KEY
+    );
+    CREATE TABLE IF NOT EXISTS messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      channel TEXT NOT NULL,
+      username TEXT NOT NULL,
+      avatar TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      created_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS reactions (
+      message_id INTEGER NOT NULL,
+      username TEXT NOT NULL,
+      emoji TEXT NOT NULL,
+      PRIMARY KEY(message_id, username, emoji)
+    );
+    ''')
+    for ch in CHANNELS:
+        c.execute('INSERT OR IGNORE INTO channels(name) VALUES (?)', (ch,))
+    c.commit(); c.close()
+
+init_db()
+
+def clean_user(name):
+    name = str(name or '').strip()
+    return name[:32] or 'Anonymous'
+
+def clean_text(text):
+    return str(text or '').replace('\x00', '').strip()[:2000]
+
+def get_messages(channel, limit=100):
+    c = db()
+    rows = c.execute('SELECT * FROM messages WHERE channel=? ORDER BY id DESC LIMIT ?', (channel, limit)).fetchall()
+    c.close()
+    return [dict(r) for r in reversed(rows)]
+
+def online_users():
+    return sorted(set(connected.values()))
+
+connected = {}
+user_sids = {}
+
+@app.get('/')
+def index():
+    return send_from_directory(BASE, 'index.html')
+
+@app.get('/health')
+def health():
+    return {'ok': True}
+
+@socketio.on('connect')
+def connected_event():
+    emit('connected', {'ok': True})
+
+@socketio.on('identify')
+def identify(data):
+    username = clean_user((data or {}).get('username'))
+    avatar = str((data or {}).get('avatar') or '')[:500]
+    sid = request_id()
+    old = connected.get(sid)
+    if old: user_sids.pop(old, None)
+    connected[sid] = username
+    user_sids[username] = sid
+    c = db()
+    c.execute('INSERT INTO users(username, avatar) VALUES(?, ?) ON CONFLICT(username) DO UPDATE SET avatar=excluded.avatar', (username, avatar))
+    c.commit(); c.close()
+    emit('presence', {'users': online_users()}, broadcast=True)
+
+def request_id():
+    from flask import request
+    return request.sid
+
+@socketio.on('load_channel')
+def load_channel(data):
+    channel = str((data or {}).get('channel') or 'general').lower()
+    if channel not in CHANNELS: channel = 'general'
+    join_room(channel)
+    emit('channel_history', {'channel': channel, 'messages': get_messages(channel)})
+
+@socketio.on('send_message')
+def send_message(data):
+    channel = str((data or {}).get('channel') or 'general').lower()
+    if channel not in CHANNELS and not channel.startswith('dm_'): return
+    username = clean_user((data or {}).get('username'))
+    avatar = str((data or {}).get('avatar') or '')[:500]
+    content = clean_text((data or {}).get('content'))
+    if not content: return
+    now = time.time()
+    c = db()
+    cur = c.execute('INSERT INTO messages(channel,username,avatar,content,created_at) VALUES(?,?,?,?,?)', (channel, username, avatar, content, now))
+    mid = cur.lastrowid
+    c.execute('INSERT INTO users(username,avatar) VALUES(?,?) ON CONFLICT(username) DO UPDATE SET avatar=excluded.avatar', (username, avatar))
+    c.commit(); c.close()
+    msg = {'id': mid, 'channel': channel, 'username': username, 'avatar': avatar, 'content': content, 'created_at': now}
+    emit('message', msg, to=channel)
+
+@socketio.on('typing')
+def typing(data):
+    channel = str((data or {}).get('channel') or 'general')
+    username = clean_user((data or {}).get('username'))
+    emit('typing', {'username': username, 'typing': bool((data or {}).get('typing'))}, to=channel, include_self=False)
+
+@socketio.on('reaction')
+def reaction(data):
+    try: mid = int((data or {}).get('message_id'))
+    except: return
+    emoji = str((data or {}).get('emoji') or '')[:8]
+    username = clean_user((data or {}).get('username'))
+    if not emoji: return
+    c = db()
+    try:
+        c.execute('INSERT INTO reactions(message_id,username,emoji) VALUES(?,?,?)', (mid, username, emoji))
+        added = True
+    except sqlite3.IntegrityError:
+        c.execute('DELETE FROM reactions WHERE message_id=? AND username=? AND emoji=?', (mid, username, emoji)); added=False
+    c.commit()
+    rows = c.execute('SELECT emoji, COUNT(*) n FROM reactions WHERE message_id=? GROUP BY emoji', (mid,)).fetchall()
+    c.close()
+    emit('reaction_update', {'message_id': mid, 'reactions': [dict(r) for r in rows]}, broadcast=True)
+
+@socketio.on('disconnect')
+def disconnected_event():
+    sid = request_id()
+    name = connected.pop(sid, None)
+    if name and user_sids.get(name) == sid: user_sids.pop(name, None)
+    emit('presence', {'users': online_users()}, broadcast=True)
+
+# WebRTC signaling: peer-to-peer media stays between browsers.
+@socketio.on('call_user')
+def call_user(data):
+    target = user_sids.get(clean_user(data.get('target')))
+    if target: emit('incoming_call', data, to=target)
+
+@socketio.on('call_accept')
+def call_accept(data):
+    target = user_sids.get(clean_user(data.get('target')))
+    if target: emit('call_accepted', data, to=target)
+
+@socketio.on('call_signal')
+def call_signal(data):
+    target = user_sids.get(clean_user(data.get('target')))
+    if target: emit('call_signal', data, to=target)
+
+@socketio.on('call_end')
+def call_end(data):
+    target = user_sids.get(clean_user(data.get('target')))
+    if target: emit('call_ended', data, to=target)
+
+if __name__ == '__main__':
+    print('Discord UI Clone running!')
+    print('Open http://127.0.0.1:5000')
+    socketio.run(app, host='0.0.0.0', port=5000, allow_unsafe_werkzeug=True)
